@@ -394,7 +394,267 @@ program
       console.error(error.message);
     }
   });
-  
+
+//
+// 🔥 PARALLEL STREAMING (MULTI MODEL)
+//
+
+program
+  .command("multi-stream")
+  .description(
+    "Stream the same prompt to multiple models in parallel"
+  )
+  .requiredOption(
+    "--models <model>",
+    "Comma separated provider:models pairs, " +
+      "e.g. openai:gpt-4,anthropic:claude-3-5-sonnet,google:gemini-2.5-flash"
+  )
+  .requiredOption("--prompt <prompt>", "Prompt text")
+  .action(async (options) => {
+
+    // Parse "provider:model,provider:model" into target objects.
+    const targets =
+      options.models
+        .split(",")
+        .map(pair => pair.trim())
+        .filter(Boolean)
+        .map(pair => {
+
+          const idx = pair.indexOf(":");
+
+          if (idx === -1) {
+            throw new Error(
+              `Invalid model "${pair}". ` +
+                `Expected format provider:model`
+            );
+          }
+
+          return {
+            provider: pair.slice(0, idx).trim(),
+            model: pair.slice(idx + 1).trim()
+          };
+        });
+
+    console.log("\n🔥 Parallel Streaming Started\n");
+
+    targets.forEach(t =>
+      console.log(`  • ${t.provider}:${t.model}`)
+    );
+
+    // Per-model accumulated output + state, keyed by provider:model.
+    const state = {};
+
+    const keyOf = (provider, model) =>
+      `${provider}:${model}`;
+
+    const ensure = (provider, model) => {
+
+      const key = keyOf(provider, model);
+
+      if (!state[key]) {
+        state[key] = {
+          provider,
+          model,
+          content: "",
+          done: false,
+          error: null
+        };
+      }
+
+      return state[key];
+    };
+
+    // Track which model the cursor is currently printing,
+    // so we only print a header when the active model switches.
+    let activeKey = null;
+
+    const writeToken = (entry, token) => {
+
+      const key = keyOf(entry.provider, entry.model);
+
+      if (key !== activeKey) {
+
+        process.stdout.write(
+          `\n\n──────── ${entry.provider}:${entry.model} ────────\n`
+        );
+
+        activeKey = key;
+      }
+
+      process.stdout.write(token);
+    };
+
+    try {
+
+      const response = await fetch(
+        `${process.env.API_URL}/v1/chat/stream/parallel`,
+        {
+          method: "POST",
+
+          headers: {
+            ...authHeaders(),
+            Accept: "text/event-stream"
+          },
+
+          body: JSON.stringify({
+            prompt: options.prompt,
+            targets
+          })
+        }
+      );
+
+      if (!response.ok) {
+
+        throw new Error(
+          `HTTP ${response.status}`
+        );
+      }
+
+      console.log(
+        "\n✅ Connected to parallel streaming endpoint\n"
+      );
+
+      const reader =
+        response.body.getReader();
+
+      const decoder =
+        new TextDecoder();
+
+      let buffer = "";
+
+      while (true) {
+
+        const { done, value } =
+          await reader.read();
+
+        if (done) {
+          break;
+        }
+
+        buffer += decoder.decode(
+          value,
+          { stream: true }
+        );
+
+        // SSE events are separated by a blank line.
+        const events =
+          buffer.split("\n\n");
+
+        // Keep the trailing (possibly incomplete) event buffered.
+        buffer = events.pop() || "";
+
+        for (const event of events) {
+
+          const lines =
+            event.split("\n");
+
+          for (const line of lines) {
+
+            if (!line.startsWith("data:")) {
+              continue;
+            }
+
+            const json =
+              line.replace("data:", "")
+                  .trim();
+
+            if (!json) {
+              continue;
+            }
+
+            try {
+
+              const parsed =
+                JSON.parse(json);
+
+              const entry = ensure(
+                parsed.provider,
+                parsed.model
+              );
+
+              // Per-model error chunk (one model failed,
+              // others keep streaming).
+              if (parsed.error) {
+
+                entry.error =
+                  parsed.errorMessage;
+
+                entry.done = true;
+
+                process.stdout.write(
+                  `\n\n❌ ${entry.provider}:${entry.model} ` +
+                    `ERROR: ${parsed.errorMessage}\n`
+                );
+
+                activeKey = null;
+
+                continue;
+              }
+
+              // Per-model completion chunk.
+              if (parsed.completed) {
+                entry.done = true;
+                continue;
+              }
+
+              const token = parsed.content || "";
+
+              if (token) {
+                entry.content += token;
+                writeToken(entry, token);
+              }
+
+            } catch (err) {
+
+              console.error(
+                "\n❌ Failed parsing SSE chunk:"
+              );
+
+              console.error(json);
+            }
+          }
+        }
+      }
+
+      // Final per-model summary.
+      console.log("\n\n========================================");
+      console.log("✅ Parallel stream completed");
+      console.log("========================================\n");
+
+      targets.forEach(t => {
+
+        const entry =
+          state[keyOf(t.provider, t.model)];
+
+        const chars =
+          entry ? entry.content.length : 0;
+
+        const status = !entry
+          ? "no output"
+          : entry.error
+            ? `error: ${entry.error}`
+            : entry.done
+              ? "completed"
+              : "incomplete";
+
+        console.log(
+          `  • ${t.provider}:${t.model} — ` +
+            `${chars} chars (${status})`
+        );
+      });
+
+      console.log("");
+
+    } catch (error) {
+
+      console.error(
+        "\n❌ Parallel Streaming Error:"
+      );
+
+      console.error(error.message);
+    }
+  });
+
 //
 // 🔥 CREATE MODEL
 //
